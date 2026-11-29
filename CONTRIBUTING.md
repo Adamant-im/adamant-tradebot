@@ -16,7 +16,7 @@ Thank you for contributing to the open-source edition of ADAMANT Trading Bot!
 
 ## Directory Structure (Issue #149)
 
-In version 10.0.0, the repository adheres to the following organization:
+In version 11.0.0, the repository adheres to the following organization:
 
 - `config/`: Named configuration files (`config.<name>.jsonc`). The project root acts as a fallback.
 - `config.default.jsonc`: Master template configuration (stays in root).

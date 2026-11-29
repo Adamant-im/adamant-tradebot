@@ -66,7 +66,7 @@ These priorities guide ALL development decisions:
 
 ## Architecture & Directory Structure
 
-In version 10.0.0, the repository follows a structured layout:
+In version 11.0.0, the repository follows a structured layout:
 
 ```text
 adamant-tradebot/

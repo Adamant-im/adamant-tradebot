@@ -1,6 +1,6 @@
 {
   "name": "adamant-tradebot",
-  "version": "10.0.0",
+  "version": "11.0.0",
   "description": "ADAMANT's self-hosted market-making bot for crypto projects & token issuers. Volume, spread, liquidity, price ranges, and dynamic order books.",
   "main": "app.js",
   "bin": {

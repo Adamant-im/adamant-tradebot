@@ -8,7 +8,7 @@ on:
       release_tag:
         description: 'Release tag to publish'
         required: false
-        default: 'v10.0.0'
+        default: 'v11.0.0'
 
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
           fetch-depth: 0
 
       - name: Verify release tag is on master
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         run: |
           git fetch origin master
           git merge-base --is-ancestor HEAD origin/master
