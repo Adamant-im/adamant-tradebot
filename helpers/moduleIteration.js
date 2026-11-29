@@ -11,7 +11,19 @@
  * @module helpers/moduleIteration
  */
 
+const { AsyncLocalStorage } = require('node:async_hooks');
 const constants = require('./const');
+
+/** @type {AsyncLocalStorage<AbortSignal>} */
+const iterationScope = new AsyncLocalStorage();
+
+/**
+ * Let work reject mutations that have not reached the exchange when its iteration times out.
+ * @returns {AbortSignal|undefined} Current iteration cancellation signal
+ */
+function getIterationSignal() {
+  return iterationScope.getStore();
+}
 
 const IDLE_INTERVAL_MS = 3000;
 
@@ -178,6 +190,7 @@ async function runExclusiveIteration(options) {
 
   let timedOut = false;
   let timer;
+  const controller = new AbortController();
   const startedAt = lock.startedAt;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
@@ -195,6 +208,7 @@ async function runExclusiveIteration(options) {
           `${moduleName} iteration ${generation} timed out after ${timeoutMs} ms. ` +
           `${lock.abandoned} abandoned iteration(s) are still in flight.`,
       ));
+      controller.abort();
     }, timeoutMs);
 
     if (typeof timer.unref === 'function') {
@@ -202,7 +216,7 @@ async function runExclusiveIteration(options) {
     }
   });
 
-  const workPromise = Promise.resolve().then(() => work());
+  const workPromise = Promise.resolve().then(() => iterationScope.run(controller.signal, work));
   workPromise.then(
       () => {
         if (!timedOut) return;
@@ -386,6 +400,7 @@ module.exports = {
   MAX_ABANDONED_ITERATIONS,
   MAX_ABANDONED_LOG_ENTRIES,
   createIterationLock,
+  getIterationSignal,
   runExclusiveIteration,
   rescheduleIteration,
   clearScheduledRestart,

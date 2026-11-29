@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to publish'
-        required: false
-        default: 'v10.0.0'
+        description: 'Release tag to publish (also select this tag as the workflow ref)'
+        required: true
+        default: 'v11.0.0'
 
 permissions:
   contents: read
@@ -19,16 +19,35 @@ jobs:
     name: Publish to npm
     runs-on: ubuntu-latest
     if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name || inputs.release_tag || github.ref }}
+          ref: refs/tags/${{ github.event.release.tag_name || inputs.release_tag }}
           fetch-depth: 0
 
       - name: Verify release tag is on master
-        if: github.event_name == 'release'
         run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag: $RELEASE_TAG"
+            exit 1
+          fi
+          TAG_REF="refs/tags/$RELEASE_TAG"
+          if [ "$GITHUB_REF" != "$TAG_REF" ]; then
+            echo "::error::Run this workflow on $TAG_REF so its provenance matches the published source"
+            exit 1
+          fi
+          if ! git show-ref --verify --quiet "$TAG_REF"; then
+            echo "::error::Release tag not found: $TAG_REF"
+            exit 1
+          fi
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "$HEAD_SHA" != "$GITHUB_SHA" ] || [ "$HEAD_SHA" != "$(git rev-parse "$TAG_REF^{commit}")" ]; then
+            echo "::error::Checked out revision does not match both $TAG_REF and the triggering commit"
+            exit 1
+          fi
           git fetch origin master
           git merge-base --is-ancestor HEAD origin/master
 
@@ -44,12 +63,10 @@ jobs:
         run: npm ci
 
       - name: Verify package version matches the release tag
-        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         run: |
           PKG_VERSION="v$(node -p "require('./package.json').version")"
-          TAG="${{ github.event.release.tag_name || inputs.release_tag }}"
-          if [ -n "$TAG" ] && [ "$PKG_VERSION" != "$TAG" ]; then
-            echo "::error::package.json version ($PKG_VERSION) does not match release tag ($TAG)"
+          if [ "$PKG_VERSION" != "$RELEASE_TAG" ]; then
+            echo "::error::package.json version ($PKG_VERSION) does not match release tag ($RELEASE_TAG)"
             exit 1
           fi
 

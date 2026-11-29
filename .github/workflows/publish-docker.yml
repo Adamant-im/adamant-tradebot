@@ -1,11 +1,15 @@
 name: Publish Docker image
 
-# Runs when a GitHub Release is published (not on every push).
-# The job is skipped unless the release tag points to a commit on master.
+# Publishes a release tag on master. For manual runs, select the same tag as the workflow ref.
 on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish (also select this tag as the workflow ref)'
+        required: true
+        default: 'v11.0.0'
 
 permissions:
   contents: read
@@ -16,18 +20,46 @@ permissions:
 jobs:
   docker:
     runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name || github.ref }}
+          ref: refs/tags/${{ github.event.release.tag_name || inputs.release_tag }}
           fetch-depth: 0
 
       - name: Verify release tag is on master
-        if: github.event_name == 'release'
         run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag: $RELEASE_TAG"
+            exit 1
+          fi
+          TAG_REF="refs/tags/$RELEASE_TAG"
+          if [ "$GITHUB_REF" != "$TAG_REF" ]; then
+            echo "::error::Run this workflow on $TAG_REF so its provenance matches the published source"
+            exit 1
+          fi
+          if ! git show-ref --verify --quiet "$TAG_REF"; then
+            echo "::error::Release tag not found: $TAG_REF"
+            exit 1
+          fi
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "$HEAD_SHA" != "$GITHUB_SHA" ] || [ "$HEAD_SHA" != "$(git rev-parse "$TAG_REF^{commit}")" ]; then
+            echo "::error::Checked out revision does not match both $TAG_REF and the triggering commit"
+            exit 1
+          fi
           git fetch origin master
           git merge-base --is-ancestor HEAD origin/master
+
+      - name: Verify package version matches the release tag
+        run: |
+          PKG_VERSION="v$(node -p "require('./package.json').version")"
+          if [ "$PKG_VERSION" != "$RELEASE_TAG" ]; then
+            echo "::error::package.json version ($PKG_VERSION) does not match release tag ($RELEASE_TAG)"
+            exit 1
+          fi
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -42,12 +74,7 @@ jobs:
       - name: Extract version tag
         id: meta
         run: |
-          if [ -n "${{ github.event.release.tag_name }}" ]; then
-            TAG="${{ github.event.release.tag_name }}"
-            TAG="${TAG#v}"
-          else
-            TAG=$(node -p "require('./package.json').version")
-          fi
+          TAG="${RELEASE_TAG#v}"
           echo "version=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push
