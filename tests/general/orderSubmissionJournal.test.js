@@ -8,7 +8,10 @@ const { appendSubmissionEvent } = require('../../helpers/orderSubmissionJournal'
 
 let directory;
 beforeEach(() => { directory = fs.mkdtempSync(path.join(os.tmpdir(), 'order-submission-journal-')); });
-afterEach(() => { fs.rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => {
+  jest.restoreAllMocks();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
 
 test('journal retains normalized uncertain intent and recovered exchange identity across independent reads', () => {
   const intent = { clientOrderId: 'tb_0123456789abcdef01', pair: 'C98/USDT', side: 'buy', type: 'LIMIT',
@@ -62,6 +65,60 @@ test('storage errors propagate to the caller instead of claiming durable evidenc
   fs.writeFileSync(file, 'existing file');
   expect(() => appendSubmissionEvent('xt', '0123456789abcdef',
       { clientOrderId: 'test', pair: 'C98/USDT', side: 'buy', type: 'LIMIT', state: 'uncertain' }, file)).toThrow();
+});
+
+test('short writes are completed before the record is synced', () => {
+  const original = fs.writeSync;
+  jest.spyOn(fs, 'writeSync').mockImplementationOnce(
+      (descriptor, buffer, offset, length, position) =>
+        original(descriptor, buffer, offset, Math.min(length, 7), position),
+  );
+  appendSubmissionEvent('xt', '0123456789abcdef',
+      { clientOrderId: 'short-write', pair: 'C98/USDT', side: 'buy', type: 'LIMIT', state: 'uncertain' },
+      directory);
+
+  const rows = fs.readFileSync(path.join(directory, 'xt-0123456789abcdef.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  expect(rows).toEqual([expect.objectContaining({ clientOrderId: 'short-write', state: 'uncertain' })]);
+});
+
+test('failed short writes roll back the partial record and preserve the next append', () => {
+  const account = '0123456789abcdef';
+  const event = { pair: 'C98/USDT', side: 'buy', type: 'LIMIT', state: 'uncertain' };
+  appendSubmissionEvent('xt', account, { ...event, clientOrderId: 'complete' }, directory);
+  const file = path.join(directory, `xt-${account}.jsonl`);
+  const completeSize = fs.statSync(file).size;
+  const original = fs.writeSync;
+  jest.spyOn(fs, 'writeSync')
+      .mockImplementationOnce(
+        (descriptor, buffer, offset, length, position) =>
+          original(descriptor, buffer, offset, Math.min(length, 7), position),
+      )
+      .mockImplementationOnce(() => 0);
+
+  expect(() => appendSubmissionEvent('xt', account, { ...event, clientOrderId: 'partial' }, directory))
+      .toThrow('Incomplete order submission journal write');
+  expect(fs.statSync(file).size).toBe(completeSize);
+
+  jest.restoreAllMocks();
+  appendSubmissionEvent('xt', account, { ...event, clientOrderId: 'next' }, directory);
+  const ids = fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line).clientOrderId);
+  expect(ids).toEqual(['complete', 'next']);
+});
+
+test('an existing incomplete tail is discarded before the next journal entry', () => {
+  const account = '0123456789abcdef';
+  const file = path.join(directory, `xt-${account}.jsonl`);
+  fs.writeFileSync(file, '{"clientOrderId":"complete"}\n{"clientOrderId":');
+
+  appendSubmissionEvent('xt', account,
+      { clientOrderId: 'next', pair: 'C98/USDT', side: 'buy', type: 'LIMIT', state: 'uncertain' },
+      directory);
+
+  const rows = fs.readFileSync(file, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  expect(rows.map((row) => row.clientOrderId)).toEqual(['complete', 'next']);
 });
 
 test('caller-controlled rotation retains four previous segments and keeps a separate uncertainty stream', () => {

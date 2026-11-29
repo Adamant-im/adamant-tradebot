@@ -324,6 +324,7 @@ module.exports = function() {
         url: `${server}${endpoint}`,
         method: 'post',
         timeout: 15000,
+        maxRedirects: 0,
         transformResponse: [parseResponse],
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',

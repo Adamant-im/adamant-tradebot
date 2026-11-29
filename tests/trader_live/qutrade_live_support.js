@@ -213,12 +213,30 @@ function createHarness(mode) {
   /**
    * @param {string} id Tracked ID
    * @param {string} status Expected state
-   * @param {boolean} [fresh=false] Use an empty cache for independent exchange verification
+   * @param {boolean} [fresh=false] Bypass adapter caches with a raw history read
    * @returns {Promise<any>} Normalized details
    */
   async function details(id, status, fresh = false) {
-    const reader = fresh ? Trader(config.apikey, config.apisecret, '', log, false, false) : trader;
-    const result = await reader.getOrderDetails(id, pair);
+    if (fresh) {
+      const before = report.requests.filter(({ endpoint }) => endpoint === '/order_history').length;
+      const response = await raw.orderHistory(pair.replace('/', '_'));
+      assert.equal(response.result, 'success', 'Fresh history read failed');
+      const rows = response.payload.filter((row) => String(row.order_id) === String(id));
+      assert.equal(rows.length, 1, `Fresh history did not identify order ${id}`);
+      const freshStatus = {
+        opened: 'new',
+        filling: 'part_filled',
+        filled: 'filled',
+        canceled: 'cancelled',
+      }[rows[0].status];
+      assert.equal(freshStatus, status, `Fresh history order ${id} expected ${status}; got ${freshStatus}`);
+      assert(
+        report.requests.filter(({ endpoint }) => endpoint === '/order_history').length > before,
+        'Fresh verification did not issue a new history request',
+      );
+    }
+
+    const result = await trader.getOrderDetails(id, pair);
     assert.equal(result?.status, status, `Order ${id} expected ${status}; got ${JSON.stringify(result)}`);
     return result;
   }

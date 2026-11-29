@@ -1,7 +1,8 @@
 {
-  "extends": "./tsconfig.json",
+  "extends": "./tsconfig.webui-api.json",
   "compilerOptions": {
-    "checkJs": false
+    "checkJs": false,
+    "types": ["node", "jest"]
   },
   "include": [
     "trade/trader/trader_qutrade.js",

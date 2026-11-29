@@ -181,6 +181,14 @@ describe('Qutrade REST transport', () => {
     expect(mock.history.post).toHaveLength(1);
     expect(JSON.stringify(log.warn.mock.calls)).not.toContain(key);
   });
+  test('does not follow redirects for signed private requests', async () => {
+    mock.onPost(/\/create_order/).reply(307, 'redirect', { location: 'https://example.invalid/create_order' });
+    await expect(
+      run(api.createOrder('CHESS_USDT', 'buy', 'limit', '2', undefined, '0.06', 'test')),
+    ).rejects.toMatchObject({ status: 307, uncertain: true });
+    expect(mock.history.post).toHaveLength(1);
+    expect(mock.history.post[0].maxRedirects).toBe(0);
+  });
   test('preserves huge order IDs before JSON number rounding', async () => {
     mock
       .onPost('https://qutrade.io/api/v2/open_orders')
@@ -697,6 +705,24 @@ describe('Qutrade order consistency', () => {
     post('cancel_orders', [order({ status: /** @type {QutradeOrder['status']} */ (state) })]);
     expect(await run(trader.cancelOrder('3708000', 'sell', 'CHESS/USDT'))).toBe(expected);
   });
+  test('cancels a pending order after verifying its ID, pair and side', async () => {
+    post('open_orders', []);
+    post('order_history', []);
+    post('pending_orders', [order({ pair: 'CHESS_USDT', side: 'sell' })]);
+    post('cancel_orders', [order({ status: 'canceled' })]);
+
+    expect(await run(trader.cancelOrder('3708000', 'sell', 'CHESS/USDT'))).toBe(true);
+    expect(mock.history.post.filter(({ url }) => url.endsWith('/pending_orders'))).toHaveLength(2);
+    expect(mock.history.post.filter(({ url }) => url.endsWith('/cancel_orders'))).toHaveLength(1);
+  });
+  test('does not cancel a pending ID when its side cannot be verified', async () => {
+    post('open_orders', []);
+    post('order_history', []);
+    post('pending_orders', [order({ pair: 'CHESS_USDT', side: 'buy' })]);
+
+    expect(await run(trader.cancelOrder('3708000', 'sell', 'CHESS/USDT'))).toBeUndefined();
+    expect(mock.history.post.some(({ url }) => url.endsWith('/cancel_orders'))).toBe(false);
+  });
   test.each(
     [null, [], [order({ order_id: 1, status: 'canceled' })], [order({ status: 'opened' })]].map((data) => ({ data })),
   )('unverified cancellation $data remains undefined', async ({ data }) => {
@@ -938,9 +964,10 @@ describe('Qutrade placement safety and recovery', () => {
     await run(trader.placeOrder('sell', 'CHESS/USDT', 0.06, 2, 1));
     post('open_orders', []);
     post('order_history', []);
+    post('pending_orders', []);
     expect(await run(other.getOrderDetails('3708000', 'CHESS/USDT'))).toBeUndefined();
     expect(await run(other.cancelOrder('3708000', 'sell', 'CHESS/USDT'))).toBeUndefined();
-    expect(mock.history.post.some(({ url }) => url.endsWith('/pending_orders') || url.endsWith('/cancel_orders')))
-      .toBe(false);
+    expect(mock.history.post.some(({ url }) => url.endsWith('/pending_orders'))).toBe(true);
+    expect(mock.history.post.some(({ url }) => url.endsWith('/cancel_orders'))).toBe(false);
   });
 });

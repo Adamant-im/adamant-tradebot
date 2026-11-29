@@ -591,6 +591,42 @@ module.exports = (
   }
 
   /**
+   * Verify that a pending row is the requested cancellable order
+   * @param {string} id Validated exchange order ID
+   * @param {QutradeSide} side Expected side, if supplied
+   * @param {QutradePair} names Requested market
+   * @returns {Promise<QutradeOrder|undefined>} Verified pending row; otherwise undefined
+   */
+  async function getVerifiedPendingOrder(id, side, names) {
+    let response;
+    try {
+      response = await api.pendingOrders(names.pairPlain);
+      if (response?.result !== 'success' || !Array.isArray(response.payload)) {
+        throw new Error('Invalid pending-order snapshot');
+      }
+
+      const ids = new Set();
+      let matched;
+      for (const row of response.payload) {
+        const pendingId = validOrderId(row?.order_id);
+        if (!pendingId || row.pair !== names.pairPlain || ids.has(pendingId)) {
+          throw new Error('Invalid pending order');
+        }
+        ids.add(pendingId);
+        if (pendingId === id) matched = row;
+      }
+
+      if (!matched || !['buy', 'sell'].includes(matched.side) || (side && matched.side !== side)) {
+        return undefined;
+      }
+      return matched;
+    } catch (error) {
+      log.warn(`Error verifying pending Qutrade cancellation ${id} on ${names.pairPlain}: ${error}`);
+      return undefined;
+    }
+  }
+
+  /**
    * Verify and cancel an order inside its per-ID cancellation queue
    * @param {string} id Validated exchange order ID
    * @param {QutradeSide} side Expected side, if supplied
@@ -602,12 +638,13 @@ module.exports = (
     // Live Qutrade repeats 'canceled' instead of the documented 'already_canceled'.
     // Verify the pre-state so a repeated request does not masquerade as a new cancellation.
     const before = await getOrderDetails(id, pair);
-    if (!before || (side && before.side && before.side !== side)) {
+    const pendingOrder = !before ? await getVerifiedPendingOrder(id, side, names) : undefined;
+    if ((!before && !pendingOrder) || (side && before?.side && before.side !== side)) {
       log.warn(`Qutrade cancelOrder(${id}, ${side}, ${pair}): pre-cancellation state or side could not be verified`);
       return undefined;
     }
 
-    if (['filled', 'cancelled', 'unknown'].includes(before.status)) {
+    if (before && ['filled', 'cancelled', 'unknown'].includes(before.status)) {
       log.log(`Qutrade cancelOrder(${id}, ${side}, ${pair}): nothing to cancel (state ${before.status})`);
       return false;
     }
