@@ -66,6 +66,7 @@ const QutradeAPI = require('../api/qutrade_api');
 const utils = require('../../helpers/utils');
 const networks = require('../../helpers/networks');
 const config = require('../../modules/configReader');
+const { getIterationSignal } = require('../../helpers/moduleIteration');
 const { appendSubmissionEvent } = require('../../helpers/orderSubmissionJournal');
 
 const API_SERVER = 'https://qutrade.io/api/v2';
@@ -538,17 +539,8 @@ module.exports = (
         return undefined;
       }
 
-      const pending = await api.pendingOrders(names.pairPlain);
-      if (pending?.result !== 'success' || !Array.isArray(pending.payload)) {
-        throw new Error('Invalid pending-order snapshot');
-      }
-      const ids = new Set();
-      for (const row of pending.payload) {
-        const pendingId = validOrderId(row?.order_id);
-        if (!pendingId || row.pair !== names.pairPlain || ids.has(pendingId)) throw new Error('Invalid pending order');
-        ids.add(pendingId);
-      }
-      if (ids.has(id)) return undefined;
+      const pending = await getPendingOrders(names.pairPlain);
+      if (!pending || pending.some((row) => validOrderId(row.order_id) === id)) return undefined;
 
       // Another connector instance may have observed this ID while the pending read was in flight.
       const terminal = terminalOrders.get(key);
@@ -591,39 +583,27 @@ module.exports = (
   }
 
   /**
-   * Verify that a pending row is the requested cancellable order
-   * @param {string} id Validated exchange order ID
-   * @param {QutradeSide} side Expected side, if supplied
-   * @param {QutradePair} names Requested market
-   * @returns {Promise<QutradeOrder|undefined>} Verified pending row; otherwise undefined
+   * Read pending orders with verified identities and directions.
+   * @param {string} pair Native pair
+   * @returns {Promise<QutradeOrder[]|undefined>} Verified snapshot
    */
-  async function getVerifiedPendingOrder(id, side, names) {
-    let response;
-    try {
-      response = await api.pendingOrders(names.pairPlain);
-      if (response?.result !== 'success' || !Array.isArray(response.payload)) {
-        throw new Error('Invalid pending-order snapshot');
-      }
-
-      const ids = new Set();
-      let matched;
-      for (const row of response.payload) {
-        const pendingId = validOrderId(row?.order_id);
-        if (!pendingId || row.pair !== names.pairPlain || ids.has(pendingId)) {
-          throw new Error('Invalid pending order');
-        }
-        ids.add(pendingId);
-        if (pendingId === id) matched = row;
-      }
-
-      if (!matched || !['buy', 'sell'].includes(matched.side) || (side && matched.side !== side)) {
-        return undefined;
-      }
-      return matched;
-    } catch (error) {
-      log.warn(`Error verifying pending Qutrade cancellation ${id} on ${names.pairPlain}: ${error}`);
-      return undefined;
-    }
+  function getPendingOrders(pair) {
+    return read(
+        `getPendingOrders(${pair})`,
+        () => api.pendingOrders(pair),
+        (rows) => {
+          if (!Array.isArray(rows)) throw new Error('Invalid pending-order snapshot');
+          const ids = new Set();
+          for (const row of rows) {
+            const id = validOrderId(row?.order_id);
+            if (!id || row.pair !== pair || !['buy', 'sell'].includes(row.side) || ids.has(id)) {
+              throw new Error('Invalid pending order');
+            }
+            ids.add(id);
+          }
+          return rows;
+        },
+    );
   }
 
   /**
@@ -638,7 +618,9 @@ module.exports = (
     // Live Qutrade repeats 'canceled' instead of the documented 'already_canceled'.
     // Verify the pre-state so a repeated request does not masquerade as a new cancellation.
     const before = await getOrderDetails(id, pair);
-    const pendingOrder = !before ? await getVerifiedPendingOrder(id, side, names) : undefined;
+    const pendingOrder = !before && (await getPendingOrders(names.pairPlain))?.find(
+        (row) => validOrderId(row.order_id) === id && (!side || row.side === side),
+    );
     if ((!before && !pendingOrder) || (side && before?.side && before.side !== side)) {
       log.warn(`Qutrade cancelOrder(${id}, ${side}, ${pair}): pre-cancellation state or side could not be verified`);
       return undefined;
@@ -690,10 +672,10 @@ module.exports = (
   }
 
   /**
-   * Use the native bulk endpoint with mandatory pair scope and verify its resulting open list
+   * Use the native bulk endpoint with mandatory pair scope and verify pending and open orders.
    * @param {string} pair Readable pair
    * @param {QutradeSide} [side] Optional side filter
-   * @returns {Promise<boolean|undefined>} true only after all scoped open orders are gone
+   * @returns {Promise<boolean|undefined>} true only after all scoped pending and open orders are gone
    */
   async function cancelAllOrders(pair, side) {
     const names = formatPairName(pair);
@@ -714,8 +696,11 @@ module.exports = (
     );
     if (!cancelled) return undefined;
 
-    const remaining = await getOpenOrders(pair);
-    if (!remaining || remaining.some((row) => !side || row.side === side)) {
+    const hasScopedOrder = (row) => !side || row.side === side;
+    // Observe pending orders first so an order triggered between reads can appear in the open snapshot.
+    const pending = await getPendingOrders(names.pairPlain);
+    const open = pending && !pending.some(hasScopedOrder) ? await getOpenOrders(pair) : undefined;
+    if (!open || open.some(hasScopedOrder)) {
       log.warn(`Qutrade cancelAllOrders(${pair}, ${side}): unable to verify that scoped orders are gone`);
       return undefined;
     }
@@ -881,7 +866,10 @@ module.exports = (
       if (!limit && coin1Amount && coin2Amount) throw new Error('Market orders require exactly one amount');
       if (limit && !utils.isPositiveNumber(price)) throw new Error('Limit price must be a finite positive number');
 
+      const iteration = getIterationSignal();
+      if (iteration?.aborted) throw new Error('Placement expired before dispatch');
       const { market, row } = await getPlacementMarket(names.pairPlain);
+      if (iteration?.aborted) throw new Error('Placement expired before dispatch');
 
       if (limit) {
         normalizedPrice = utils.quantizeToStep(price, market.coin2Precision, 0, side === 'buy' ? 'floor' : 'ceil');

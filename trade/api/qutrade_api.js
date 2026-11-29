@@ -24,6 +24,7 @@
 const crypto = require('crypto');
 const axios = require('axios').default;
 const parseBigInt = /** @type {QutradeJsonParser} */ (/** @type {unknown} */ (require('json-parse-bigint')));
+const { getIterationSignal } = require('../../helpers/moduleIteration');
 const { httpErrorCodeDescriptions } = require('./qutrade_errors');
 
 /** A sanitized failure that never retains signed Axios configuration */
@@ -80,6 +81,7 @@ function parseCancellationEnvelope(text) {
 
 const DEFAULT_BASE_URL = 'https://qutrade.io/api/v2';
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+const MAX_TIMER_DELAY_MS = 2147483647;
 
 // Share rate limits, signing order and identical in-flight public reads across clients.
 // Pacing is endpoint-specific; /depth and /create_order permit 10 requests per second.
@@ -101,28 +103,57 @@ function getServerState(server) {
 }
 
 /**
+ * Cancel a placement's queue wait without interrupting a request that has reached HTTP.
+ * @param {Promise<unknown>} ready Queue barrier
+ * @param {AbortSignal} [signal] Trading iteration signal
+ * @returns {Promise<unknown>} Barrier completion
+ */
+function waitForAdmission(ready, signal) {
+  if (!signal) return ready;
+  const failure = () => new QutradeRequestError('Placement expired before dispatch', undefined, false);
+  if (signal.aborted) return Promise.reject(failure());
+
+  let onAbort;
+  return new Promise((resolve, reject) => {
+    onAbort = () => reject(failure());
+    signal.addEventListener('abort', onAbort, { once: true });
+    ready.then(resolve, reject);
+  }).finally(() => signal.removeEventListener('abort', onAbort));
+}
+
+/**
  * Pace each endpoint independently and serialize signed requests only while they are in flight
  * @template T
  * @param {string} server API origin
  * @param {string} endpoint Endpoint without query
  * @param {(state: ReturnType<typeof getServerState>) => Promise<T>} task One HTTP operation
  * @param {string} [key] Credential for tonce ordering; omit for public reads
+ * @param {AbortSignal} [signal] Trading iteration signal for a placement awaiting dispatch
  * @returns {Promise<T>} Operation result; mutations are never retried
  */
-function scheduleRequest(server, endpoint, task, key) {
+function scheduleRequest(server, endpoint, task, key, signal) {
   const state = getServerState(server);
   const previous = state.endpointQueues.get(endpoint) || Promise.resolve();
-  const request = previous.then(async () => {
+  const request = waitForAdmission(previous, signal).then(async () => {
     for (;;) {
+      if (signal?.aborted) throw new QutradeRequestError('Placement expired before dispatch', undefined, false);
       const delay = Math.max(state.cooldownUntil, state.nextAllowed.get(endpoint) || 0) - Date.now();
       if (delay > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        let timer;
+        const ready = new Promise((resolve) => {
+          timer = setTimeout(resolve, Math.min(delay, MAX_TIMER_DELAY_MS));
+        });
+        try {
+          await waitForAdmission(ready, signal);
+        } finally {
+          clearTimeout(timer);
+        }
         continue;
       }
 
       const inFlight = key && state.privateInFlight.get(key);
       if (inFlight) {
-        await inFlight;
+        await waitForAdmission(inFlight, signal);
         continue;
       }
 
@@ -139,7 +170,8 @@ function scheduleRequest(server, endpoint, task, key) {
     }
   });
 
-  const settled = request.catch(() => undefined);
+  // An aborted waiter must not let its successors overtake a still-active predecessor.
+  const settled = Promise.all([previous, request.catch(() => undefined)]).then(() => undefined);
   state.endpointQueues.set(endpoint, settled);
   void settled.then(() => {
     if (state.endpointQueues.get(endpoint) === settled) state.endpointQueues.delete(endpoint);
@@ -222,6 +254,11 @@ module.exports = function() {
           responseOrError :
           undefined;
     const status = response?.status;
+    if (status >= 300 && status < 400) {
+      const message = `Qutrade ${endpoint}: HTTP ${status} redirect response`;
+      logger.warn(message);
+      throw new QutradeRequestError(message, status, true);
+    }
     let data = response?.data;
     if (status === 200 && ['/cancel_orders', '/cancel_all_orders'].includes(endpoint) && typeof data === 'string') {
       data = parseCancellationEnvelope(data) ?? data;
@@ -300,10 +337,11 @@ module.exports = function() {
    * Sends a serialized authenticated POST request with Ed25519 signing.
    * @param {string} endpoint API path
    * @param {QutradeParameters} parameters POST parameters excluding tonce
+   * @param {AbortSignal} [signal] Trading iteration signal for a placement awaiting dispatch
    * @template T
    * @returns {Promise<QutradeResponse<T>>} Qutrade response envelope
    */
-  function protectedRequest(endpoint, parameters = {}) {
+  function protectedRequest(endpoint, parameters = {}, signal) {
     const server = baseUrl;
     const requestKey = apiKey;
     let signingKey;
@@ -334,7 +372,7 @@ module.exports = function() {
         data: body,
       }).catch((error) => error);
       return handleResponse(response, endpoint);
-    }, requestKey);
+    }, requestKey, signal);
   }
 
   return {
@@ -456,7 +494,7 @@ module.exports = function() {
         requested_base_amount: baseAmount,
         requested_quote_amount: quoteAmount,
         requested_price: price,
-      });
+      }, getIterationSignal());
     },
 
     /**

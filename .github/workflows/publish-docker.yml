@@ -1,14 +1,13 @@
 name: Publish Docker image
 
-# Runs when a GitHub Release is published (not on every push).
-# The job is skipped unless the release tag points to a commit on master.
+# Publishes a release tag on master. For manual runs, select the same tag as the workflow ref.
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag to publish'
+        description: 'Release tag to publish (also select this tag as the workflow ref)'
         required: true
         default: 'v11.0.0'
 
@@ -38,12 +37,17 @@ jobs:
             exit 1
           fi
           TAG_REF="refs/tags/$RELEASE_TAG"
+          if [ "$GITHUB_REF" != "$TAG_REF" ]; then
+            echo "::error::Run this workflow on $TAG_REF so its provenance matches the published source"
+            exit 1
+          fi
           if ! git show-ref --verify --quiet "$TAG_REF"; then
             echo "::error::Release tag not found: $TAG_REF"
             exit 1
           fi
-          if [ "$(git rev-parse "$TAG_REF^{commit}")" != "$(git rev-parse HEAD)" ]; then
-            echo "::error::Checked out revision does not match $TAG_REF"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          if [ "$HEAD_SHA" != "$GITHUB_SHA" ] || [ "$HEAD_SHA" != "$(git rev-parse "$TAG_REF^{commit}")" ]; then
+            echo "::error::Checked out revision does not match both $TAG_REF and the triggering commit"
             exit 1
           fi
           git fetch origin master

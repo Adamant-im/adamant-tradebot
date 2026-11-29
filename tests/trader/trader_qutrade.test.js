@@ -17,6 +17,9 @@ jest.mock('../../trade/settings/tradeParams_qutrade', () => ({}), { virtual: tru
 jest.mock('../../helpers/orderSubmissionJournal', () => ({ appendSubmissionEvent: jest.fn() }));
 const { silentLog } = require('./stubConfigReader');
 const { appendSubmissionEvent } = require('../../helpers/orderSubmissionJournal');
+const {
+  createIterationLock, runExclusiveIteration, ITERATION_TIMEOUT_MS,
+} = require('../../helpers/moduleIteration');
 const Api = require('../../trade/api/qutrade_api');
 const Trader = require('../../trade/trader/trader_qutrade');
 const { market, order, success } = require('./trader_qutrade.mock');
@@ -188,6 +191,63 @@ describe('Qutrade REST transport', () => {
     ).rejects.toMatchObject({ status: 307, uncertain: true });
     expect(mock.history.post).toHaveLength(1);
     expect(mock.history.post[0].maxRedirects).toBe(0);
+  });
+
+  test('drops a placement when its iteration expires in a server cooldown', async () => {
+    api.setConfig('https://cooldown.example.invalid/api/v2', key, secret, '', log);
+    mock.onGet(/\/depth/).reply(429, { result: 'error', code: 429 }, { 'retry-after': '660' });
+    mock.onPost(/\/create_order/).reply(200, success(order()));
+    await run(api.orderBook('CHESS_USDT', 10).catch(() => undefined));
+
+    let failure;
+    const iteration = runExclusiveIteration({
+      moduleName: 'qutrade test',
+      lock: createIterationLock(),
+      work: async () => {
+        await api.createOrder('CHESS_USDT', 'sell', 'limit', '4', undefined, '0.06114', 'test')
+            .catch((error) => { failure = error; });
+      },
+      log,
+      notify: false,
+      exit: false,
+    });
+    await jest.advanceTimersByTimeAsync(ITERATION_TIMEOUT_MS);
+    expect(await iteration).toBe(false);
+    expect(failure).toMatchObject({ uncertain: false, message: 'Placement expired before dispatch' });
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect(mock.history.post).toHaveLength(0);
+    expect((await run(api.createOrder('CHESS_USDT', 'sell', 'limit', '4', undefined, '0.06114', 'next'))).result)
+        .toBe('success');
+  });
+
+  test('an expired waiter does not release the endpoint while an earlier placement is in flight', async () => {
+    api.setConfig('https://queue.example.invalid/api/v2', key, secret, '', log);
+    /** @type {(reply: [number, ReturnType<typeof success>]) => void} */
+    let finishFirst = () => { throw new Error('First placement did not reach the transport'); };
+    mock.onPost(/\/create_order/)
+        .replyOnce(() => new Promise((resolve) => { finishFirst = resolve; }))
+        .onPost(/\/create_order/).reply(200, success(order()));
+    const place = (label) => api.createOrder('CHESS_USDT', 'sell', 'limit', '4', undefined, '0.06114', label);
+    const first = place('first');
+    await jest.advanceTimersByTimeAsync(0);
+    const iteration = runExclusiveIteration({
+      moduleName: 'qutrade test',
+      lock: createIterationLock(),
+      work: async () => { await place('expired').catch(() => undefined); },
+      timeoutMs: 20,
+      log,
+      notify: false,
+      exit: false,
+    });
+    await jest.advanceTimersByTimeAsync(0);
+    const next = place('next');
+    await jest.advanceTimersByTimeAsync(20);
+    expect(await iteration).toBe(false);
+    expect(mock.history.post).toHaveLength(1);
+
+    finishFirst([200, success(order())]);
+    await run(Promise.all([first, next]));
+    expect(mock.history.post.map((request) => new URLSearchParams(request.data).get('label'))).toEqual(['first', 'next']);
   });
   test('preserves huge order IDs before JSON number rounding', async () => {
     mock
@@ -534,7 +594,7 @@ describe('Qutrade order consistency', () => {
     const other = Trader(key, secret, '', log, false, false);
     expect(await run(other.getOrderDetails('5000000', 'CHESS/USDT'))).toHaveProperty('status', 'unknown');
 
-    post('pending_orders', [{ order_id: late.order_id, pair: late.pair }]);
+    post('pending_orders', [{ order_id: late.order_id, pair: late.pair, side: late.side }]);
     expect(await run(other.getOrderDetails('5000000', 'CHESS/USDT'))).toBeUndefined();
 
     mock.onPost(/\/pending_orders/).reply(503);
@@ -788,11 +848,23 @@ describe('Qutrade order consistency', () => {
   test('bulk cancel uses pair/side filters and verifies no remaining scoped orders', async () => {
     post('cancel_all_orders', [order({ status: 'canceled' })]);
     post('open_orders', []);
+    post('pending_orders', [order({ order_id: 123, side: 'buy' })]);
     expect(await run(trader.cancelAllOrders('CHESS/USDT', 'sell'))).toBe(true);
     expect(mock.history.post[0].data).toContain('pair=CHESS_USDT');
     expect(mock.history.post[0].data).toContain('side=sell');
     post('open_orders', [order()]);
     expect(await run(trader.cancelAllOrders('CHESS/USDT'))).toBeUndefined();
+  });
+
+  test.each([
+    [200, success([order({ type: 'stop_market', status: 'pending' })])],
+    [200, success([order({ pair: 'BTC_USDT' })])],
+    [503, undefined],
+  ])('bulk cancel stays unverified with pending orders or an invalid pending snapshot (%s)', async (status, response) => {
+    post('cancel_all_orders', []);
+    post('open_orders', []);
+    mock.onPost(/\/pending_orders/).reply(status, response);
+    expect(await run(trader.cancelAllOrders('CHESS/USDT', 'sell'))).toBeUndefined();
   });
 });
 
@@ -943,6 +1015,19 @@ describe('Qutrade placement safety and recovery', () => {
     });
     expect(placed.orderId).toBeUndefined();
     expect(mock.history.post.filter((r) => r.url.endsWith('/create_order'))).toHaveLength(1);
+  });
+
+  test('reconciles HTTP 307 even with a business-error body', async () => {
+    mock.onPost(/\/create_order/).reply(307, { result: 'error', code: 400, message: 'Bad Request' });
+    post('open_orders', []);
+    post('order_history', []);
+    const placement = await run(trader.placeOrder('sell', 'CHESS/USDT', 0.06, 2));
+    expect(placement).toMatchObject({ isSubmissionUncertain: true });
+    expect(mock.history.post.filter(({ url }) => url.endsWith('/create_order'))).toHaveLength(1);
+    expect(mock.history.post.some(({ url }) => url.endsWith('/open_orders'))).toBe(true);
+    expect(appendSubmissionEvent).toHaveBeenLastCalledWith(
+        'qutrade', expect.any(String), expect.objectContaining({ state: 'uncertain' }), undefined, expect.any(Object),
+    );
   });
   test('does not reconcile an HTTP 429 placement refusal even if the body claims a server error', async () => {
     mock.onPost(/\/create_order/).reply(429, { result: 'error', code: 500, message: 'Internal Server Error' });

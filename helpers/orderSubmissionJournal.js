@@ -24,6 +24,48 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+
+// Rotation and rollback only touch files owned by this writer, including across process restarts.
+const writerId = `${process.pid}-${randomUUID()}`;
+/** @type {Map<string,string|null>} Parent sync boundary, or null once it is durable */
+const writerParents = new Map();
+
+/**
+ * Persist directory entries on filesystems where a file fsync does not persist its name.
+ * @param {string} directory Directory path
+ */
+function syncDirectory(directory) {
+  const descriptor = fs.openSync(directory, 'r');
+  try {
+    fs.fsyncSync(descriptor);
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
+/**
+ * Create a writer directory and persist its name and any newly created parents.
+ * @param {string} root Common journal location
+ * @returns {string} Directory exclusive to this writer
+ */
+function prepareWriterDirectory(root) {
+  const directory = path.resolve(root, writerId);
+  const created = fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (!created && writerParents.get(directory) === null) return directory;
+
+  const workingDirectory = process.cwd();
+  const defaultRoot = path.join(workingDirectory, 'logs/order-submissions');
+  let through = writerParents.get(directory) ?? (root === defaultRoot ? workingDirectory : path.dirname(root));
+  if (created && path.dirname(created).length < through.length) through = path.dirname(created);
+  writerParents.set(directory, through);
+  for (let parent = path.dirname(directory); ; parent = path.dirname(parent)) {
+    syncDirectory(parent);
+    if (parent === through) break;
+  }
+  writerParents.set(directory, null);
+  return directory;
+}
 
 /**
  * Roll a size-limited journal while retaining recent evidence
@@ -100,7 +142,7 @@ function writeComplete(descriptor, contents) {
  * @param {string} exchange Lowercase connector name
  * @param {string} accountReference Non-secret credential fingerprint
  * @param {SubmissionEvent} event Recovery evidence
- * @param {string} [directory] Override; defaults to ./logs/order-submissions in the working directory, alongside bot.log
+ * @param {string} [directory] Journal root; defaults to ./logs/order-submissions, with a subdirectory per writer
  * @param {JournalOptions} [options] Optional stream and size-based retention
  * @returns {void} Throws on storage failure so the caller can report the missing durable evidence
  */
@@ -111,9 +153,8 @@ function appendSubmissionEvent(exchange, accountReference, event, directory = pa
     throw new Error('Invalid order submission journal identity');
   }
 
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-
-  const file = path.join(directory, `${exchange}-${accountReference}${stream ? `-${stream}` : ''}.jsonl`);
+  const writerDirectory = prepareWriterDirectory(path.resolve(directory));
+  const file = path.join(writerDirectory, `${exchange}-${accountReference}${stream ? `-${stream}` : ''}.jsonl`);
   const line = JSON.stringify({ timestamp: Date.now(), exchange, ...event }) + '\n';
   if (rotation) rotateJournal(file, Buffer.byteLength(line), rotation);
 
@@ -123,6 +164,7 @@ function appendSubmissionEvent(exchange, accountReference, event, directory = pa
     completeSize = discardIncompleteTail(descriptor);
     writeComplete(descriptor, Buffer.from(line));
     fs.fsyncSync(descriptor);
+    syncDirectory(writerDirectory);
   } catch (error) {
     if (completeSize !== undefined) {
       try {
